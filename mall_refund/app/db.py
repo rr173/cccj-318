@@ -1,0 +1,151 @@
+"""SQLite 连接管理与建表。
+
+并发安全要点：
+- 每个请求一个连接（check_same_thread=False + 请求级依赖）；
+- 打开 WAL，读写不互相阻塞；busy_timeout 让锁等待而不是立即报错；
+- 退款结算在单事务内先对 orders 行加 EXCLUSIVE 锁（BEGIN IMMEDIATE），
+  配合 refund_items 对 item_id 的 UNIQUE 约束，保证同一退件绝不会
+  在两个并发结算里被使用两次。
+"""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+from collections.abc import Iterator
+
+DEFAULT_DB_PATH = os.environ.get(
+    "MALL_REFUND_DB", os.path.join(os.path.dirname(__file__), "..", "mall_refund.db")
+)
+
+# 演示用门店与商场密钥。生产环境应通过环境变量/密钥管理注入。
+DEFAULT_MALL_KEY = os.environ.get("MALL_ADMIN_KEY", "mall-admin-key")
+SEED_STORES = [
+    ("S01", "一号门店", "store-S01-key"),
+    ("S02", "二号门店", "store-S02-key"),
+]
+
+SCHEMA = """
+PRAGMA journal_mode=WAL;
+PRAGMA foreign_keys=ON;
+
+-- 门店：各店持有独立 api_key，只能看到/操作本店数据
+CREATE TABLE IF NOT EXISTS stores (
+    store_id     TEXT PRIMARY KEY,
+    store_name   TEXT NOT NULL,
+    api_key      TEXT NOT NULL UNIQUE
+);
+
+-- 订单：签单时冻结门槛/满减额/原价合计/应付（满减由商场承担，仅一档）
+CREATE TABLE IF NOT EXISTS orders (
+    order_id            TEXT PRIMARY KEY,
+    threshold_cents     INTEGER NOT NULL CHECK (threshold_cents >= 0),
+    discount_cents      INTEGER NOT NULL CHECK (discount_cents >= 0
+                                                 AND discount_cents <= threshold_cents),
+    original_total      INTEGER NOT NULL CHECK (original_total >= 0),
+    -- 签单应付（冻结）：原价合计 - 签单时满减
+    payable_cents       INTEGER NOT NULL CHECK (payable_cents >= 0),
+    paid_cents          INTEGER,          -- 首次本地收款，未收为 NULL
+    paid_at             TEXT,
+    created_at          TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- 订单商品（每件独立编号）。settlement_cents 在签单时冻结为原价，
+-- 即商户按原价结算；满减不摊到任何门店，由商场承担。
+CREATE TABLE IF NOT EXISTS order_items (
+    item_id             TEXT PRIMARY KEY,
+    order_id            TEXT NOT NULL REFERENCES orders(order_id),
+    store_id            TEXT NOT NULL REFERENCES stores(store_id),
+    name                TEXT NOT NULL,
+    price_cents         INTEGER NOT NULL CHECK (price_cents >= 0),
+    settlement_cents    INTEGER NOT NULL CHECK (settlement_cents = price_cents),
+    -- 当前状态：signed 已签单 / confirmed 本店已验收 / refunded 已进入退款结算
+    status              TEXT NOT NULL DEFAULT 'signed'
+                        CHECK (status IN ('signed', 'confirmed', 'refunded')),
+    UNIQUE (order_id, item_id)
+);
+CREATE INDEX IF NOT EXISTS idx_items_order ON order_items(order_id);
+CREATE INDEX IF NOT EXISTS idx_items_store ON order_items(store_id, order_id);
+
+-- 门店验收记录：同店确认同一退件只有一行（重复确认不能重复退）
+CREATE TABLE IF NOT EXISTS return_confirmations (
+    confirmation_id     INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_id             TEXT NOT NULL REFERENCES order_items(item_id),
+    store_id            TEXT NOT NULL REFERENCES stores(store_id),
+    order_id            TEXT NOT NULL REFERENCES orders(order_id),
+    confirmed_at        TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (item_id)
+);
+
+-- 退款批次（一次退款动作，可覆盖多店已确认退件）
+CREATE TABLE IF NOT EXISTS refunds (
+    refund_id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id            TEXT NOT NULL REFERENCES orders(order_id),
+    -- 本轮重判后保留商品的应付（保留原价合计 - 重判满减）
+    retained_payable    INTEGER NOT NULL CHECK (retained_payable >= 0),
+    -- 本轮完成后客户累计应退 = 原实付 - 保留应付；
+    -- 满减失效导致其为负时，表示客户净欠商场（由待补款体现），故允许负值
+    cumulative_due      INTEGER NOT NULL,
+    -- 本轮新增的客户实退（先冲待补后的剩余，待补未冲平则为 0）
+    customer_refund     INTEGER NOT NULL CHECK (customer_refund >= 0),
+    -- 本轮新增/冲减的客户待补（正数表示新增待补，负数表示冲减待补）
+    receivable_delta    INTEGER NOT NULL,
+    -- 本轮商户冲回（按本店实际进退款的件的原结算额汇总）
+    merchant_chargeback INTEGER NOT NULL CHECK (merchant_chargeback >= 0),
+    -- 本轮商场承担额的减少量（因满减失效而少承担的部分）
+    mall_bearing_delta  INTEGER NOT NULL,
+    created_at          TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_refunds_order ON refunds(order_id);
+
+-- 退款-商品明细：UNIQUE(item_id) 是「同一退件不得结算两次」的最终防线，
+-- 即使两个并发事务同时选中该件，第二个也会因约束失败而整体回滚。
+CREATE TABLE IF NOT EXISTS refund_items (
+    refund_id           INTEGER NOT NULL REFERENCES refunds(refund_id),
+    item_id             TEXT NOT NULL REFERENCES order_items(item_id),
+    order_id            TEXT NOT NULL REFERENCES orders(order_id),
+    store_id            TEXT NOT NULL REFERENCES stores(store_id),
+    -- 冻结的原结算额（=原价），商户据此冲回
+    settlement_cents    INTEGER NOT NULL CHECK (settlement_cents >= 0),
+    PRIMARY KEY (refund_id, item_id),
+    UNIQUE (item_id)
+);
+"""
+
+
+def get_connection(db_path: str | None = None) -> sqlite3.Connection:
+    path = db_path or DEFAULT_DB_PATH
+    # isolation_level=None：autocommit 模式，事务全部由服务层显式
+    # BEGIN/BEGIN IMMEDIATE 控制，避免隐式事务与锁升级带来的不确定性。
+    conn = sqlite3.connect(path, timeout=30, check_same_thread=False,
+                           isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA busy_timeout=30000")
+    return conn
+
+
+def init_db(db_path: str | None = None) -> None:
+    """建表并写入演示门店（幂等）。"""
+    conn = get_connection(db_path)
+    try:
+        conn.executescript(SCHEMA)
+        for store_id, name, key in SEED_STORES:
+            conn.execute(
+                "INSERT OR IGNORE INTO stores(store_id, store_name, api_key) "
+                "VALUES (?, ?, ?)",
+                (store_id, name, key),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_conn() -> Iterator[sqlite3.Connection]:
+    """FastAPI 依赖：请求级连接，结束时关闭。"""
+    conn = get_connection()
+    try:
+        yield conn
+    finally:
+        conn.close()
