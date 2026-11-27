@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 
 from fastapi import APIRouter, Depends
+from fastapi.responses import JSONResponse
 
 from ..db import get_conn
 from ..payouts import (
@@ -16,8 +17,24 @@ from ..payouts import (
     record_receipt,
     send_payout,
 )
+from ..reservations import (
+    cancel_reservation,
+    complete_reservation,
+    create_reservation,
+    create_sku,
+    fix_pick_list,
+    get_reservation,
+    get_sku,
+    list_inventory,
+    list_reservations,
+    list_skus,
+    update_sku,
+)
 from ..schemas import (
     CustomerLedgerOut,
+    CompleteReservationIn,
+    FixPickListIn,
+    InventoryOut,
     OrderCreateIn,
     OrderOut,
     PaymentIn,
@@ -27,8 +44,12 @@ from ..schemas import (
     RefundSettleIn,
     RefundOut,
     ReceiptIn,
+    ReservationCreateIn,
+    ReservationOut,
     StoreAccountOut,
     ItemOut,
+    SkuIn,
+    SkuOut,
 )
 from ..security import require_mall
 from ..services import (
@@ -162,3 +183,90 @@ def store_account_endpoint(
     store_id: str, conn: sqlite3.Connection = Depends(get_conn)
 ) -> StoreAccountOut:
     return list_store_accounts(conn, [store_id])[0]
+
+
+# ============================================================== 到店提货预约
+
+
+@router.post("/skus/{sku_id}", response_model=SkuOut, status_code=201)
+def create_sku_endpoint(
+    sku_id: str, payload: SkuIn, conn: sqlite3.Connection = Depends(get_conn)
+) -> SkuOut:
+    return create_sku(conn, sku_id, payload)
+
+
+@router.put("/skus/{sku_id}", response_model=SkuOut)
+def update_sku_endpoint(
+    sku_id: str, payload: SkuIn, conn: sqlite3.Connection = Depends(get_conn)
+) -> SkuOut:
+    return update_sku(conn, sku_id, payload)
+
+
+@router.get("/skus", response_model=list[SkuOut])
+def list_skus_endpoint(conn: sqlite3.Connection = Depends(get_conn)) -> list[SkuOut]:
+    return list_skus(conn)
+
+
+@router.get("/skus/{sku_id}", response_model=SkuOut)
+def get_sku_endpoint(
+    sku_id: str, conn: sqlite3.Connection = Depends(get_conn)
+) -> SkuOut:
+    return get_sku(conn, sku_id)
+
+
+@router.get("/inventory", response_model=list[InventoryOut])
+def list_inventory_endpoint(
+    store_id: str | None = None, conn: sqlite3.Connection = Depends(get_conn)
+) -> list[InventoryOut]:
+    return list_inventory(conn, store_id)
+
+
+@router.post("/reservations", response_model=ReservationOut, status_code=201)
+def create_reservation_endpoint(
+    payload: ReservationCreateIn, conn: sqlite3.Connection = Depends(get_conn)
+) -> JSONResponse:
+    view, created = create_reservation(conn, payload)
+    # 幂等重试返回 200，新建返回 201，便于调用方区分
+    return JSONResponse(view.model_dump(), status_code=201 if created else 200)
+
+
+@router.get("/reservations", response_model=list[ReservationOut])
+def list_reservations_endpoint(
+    include_finished: bool = False, conn: sqlite3.Connection = Depends(get_conn)
+) -> list[ReservationOut]:
+    return list_reservations(conn, include_finished)
+
+
+@router.get("/reservations/{reservation_id}", response_model=ReservationOut)
+def get_reservation_endpoint(
+    reservation_id: str, conn: sqlite3.Connection = Depends(get_conn)
+) -> ReservationOut:
+    return get_reservation(conn, reservation_id)
+
+
+@router.post("/reservations/{reservation_id}/fix", response_model=ReservationOut)
+def fix_pick_list_endpoint(
+    reservation_id: str,
+    payload: FixPickListIn | None = None,
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> ReservationOut:
+    return fix_pick_list(conn, reservation_id, payload or FixPickListIn())
+
+
+@router.post("/reservations/{reservation_id}/cancel", response_model=ReservationOut)
+def cancel_reservation_endpoint(
+    reservation_id: str, conn: sqlite3.Connection = Depends(get_conn)
+) -> ReservationOut:
+    return cancel_reservation(conn, reservation_id)
+
+
+@router.post("/reservations/{reservation_id}/complete", response_model=ReservationOut)
+def complete_reservation_endpoint(
+    reservation_id: str,
+    payload: CompleteReservationIn,
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> ReservationOut:
+    view, _order_id = complete_reservation(
+        conn, reservation_id, payload.paid_cents, payload.order_id
+    )
+    return view

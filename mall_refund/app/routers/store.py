@@ -15,7 +15,20 @@ from ..payouts import (
     list_store_payout_lines,
     store_account,
 )
-from ..schemas import ConfirmationOut, ItemOut, StoreAccountOut, StorePayoutLineOut
+from ..reservations import (
+    list_store_reservation_items,
+    mark_item_ready,
+    report_inventory,
+)
+from ..schemas import (
+    ConfirmationOut,
+    InventoryOut,
+    InventoryReportIn,
+    ItemOut,
+    StoreAccountOut,
+    StorePayoutLineOut,
+    StoreReservationItemOut,
+)
 from ..security import StorePrincipal, require_store
 from ..services import confirm_return, list_store_items
 
@@ -70,3 +83,48 @@ def get_payout_endpoint(
     conn=Depends(get_conn),
 ) -> StorePayoutLineOut:
     return get_store_payout_line(conn, store.store_id, payout_id)
+
+
+# ============================================================== 报量与提货预约
+
+
+@router.put("/inventory", response_model=list[InventoryOut])
+def report_inventory_endpoint(
+    payload: InventoryReportIn,
+    store: StorePrincipal = Depends(require_store),
+    conn=Depends(get_conn),
+) -> list[InventoryOut]:
+    # 门店以本店身份全量上报本店各 SKU 未售实物总数（含已留货）
+    return report_inventory(conn, store.store_id, payload.lines)
+
+
+@router.get("/inventory", response_model=list[InventoryOut])
+def list_inventory_endpoint(
+    store: StorePrincipal = Depends(require_store),
+    conn=Depends(get_conn),
+) -> list[InventoryOut]:
+    from ..reservations import list_inventory
+
+    return list_inventory(conn, store.store_id)
+
+
+@router.get("/reservations", response_model=list[StoreReservationItemOut])
+def list_reservations_endpoint(
+    store: StorePrincipal = Depends(require_store),
+    conn=Depends(get_conn),
+) -> list[StoreReservationItemOut]:
+    # 只能看到本店被分到的单位，他店备货明细不可见
+    return list_store_reservation_items(conn, store.store_id)
+
+
+@router.post(
+    "/reservations/{reservation_id}/items/{line_no}/ready",
+    response_model=StoreReservationItemOut,
+)
+def mark_ready_endpoint(
+    reservation_id: str,
+    line_no: int,
+    store: StorePrincipal = Depends(require_store),
+    conn=Depends(get_conn),
+) -> StoreReservationItemOut:
+    return mark_item_ready(conn, store.store_id, reservation_id, line_no)

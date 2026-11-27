@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, Field, StrictInt, field_validator, model_validator
@@ -194,3 +195,139 @@ class StoreAccountOut(BaseModel):
     draft_hold_cents: int
     available_cents: int
     owed_cents: int
+
+
+# ============================================================== 到店提货预约
+
+
+class SkuIn(BaseModel):
+    # 商场维护 SKU 名称与统一售价（整数分）
+    name: str = Field(min_length=1, max_length=128)
+    price_cents: StrictInt = Field(ge=0)
+
+
+class SkuOut(BaseModel):
+    sku_id: str
+    name: str
+    price_cents: int
+    created_at: str
+    updated_at: str
+
+
+class InventoryLineIn(BaseModel):
+    # 门店报量：本店该 SKU 的未售实物总数（含已为预约留着的货），全量覆盖
+    sku_id: str = Field(min_length=1, max_length=64)
+    unsold_count: StrictInt = Field(ge=0)
+
+
+class InventoryReportIn(BaseModel):
+    lines: list[InventoryLineIn] = Field(min_length=1)
+
+
+class InventoryOut(BaseModel):
+    store_id: str
+    sku_id: str
+    unsold_count: int
+    updated_at: str
+
+
+class ReservationItemIn(BaseModel):
+    # 需要的商品单位：同一 SKU 可出现多行（多件），各行可接受门店可不同
+    sku_id: str = Field(min_length=1, max_length=64)
+    quantity: StrictInt = Field(ge=1)
+    acceptable_stores: list[str] = Field(min_length=1)
+
+    @field_validator("acceptable_stores")
+    @classmethod
+    def _unique_stores(cls, v: list[str]) -> list[str]:
+        if len(v) != len(set(v)):
+            raise ValueError("同一件的可接受门店不能重复")
+        return v
+
+
+class ReservationCreateIn(BaseModel):
+    reservation_id: str = Field(min_length=1, max_length=64)
+    # 必须带时区的绝对失效时间，服务端统一转 UTC 存储
+    expires_at: datetime
+    threshold_cents: StrictInt = Field(ge=0)
+    discount_cents: StrictInt = Field(ge=0)
+    items: list[ReservationItemIn] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _discount_within_threshold(self) -> "ReservationCreateIn":
+        if self.discount_cents > self.threshold_cents:
+            raise ValueError("满减额不得高于满减门槛")
+        return self
+
+    @field_validator("expires_at")
+    @classmethod
+    def _expires_must_be_aware(cls, v: datetime) -> datetime:
+        # 不接受无时区的本地时间，避免不同部署环境解释不一致
+        if v.tzinfo is None or v.utcoffset() is None:
+            raise ValueError("expires_at 必须带时区（如 2026-12-01T10:00:00+08:00）")
+        return v
+
+
+class FixLineIn(BaseModel):
+    # 固定清单的一行；line_no 为取货清单内单位序号（从 1 开始，按 SKU 顺序展开）
+    line_no: StrictInt = Field(ge=1)
+    store_id: str = Field(min_length=1, max_length=32)
+
+
+class FixPickListIn(BaseModel):
+    # 为空表示由系统按可行性自动固定全部单位；非空则逐件指定
+    assignments: list[FixLineIn] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _unique_lines(self) -> "FixPickListIn":
+        nos = [a.line_no for a in self.assignments]
+        if len(nos) != len(set(nos)):
+            raise ValueError("同一单位不能指定两家门店")
+        return self
+
+
+class CompleteReservationIn(BaseModel):
+    # 本地收款结果（不接支付系统），必须等于按预约条件冻结的应付
+    paid_cents: StrictInt = Field(ge=0)
+    # 可选：商场指定成交订单号；不传则默认 RO-<预约号>。
+    # 重试时传同一号即幂等返回；与既有订单撞号且非本预约订单则 409。
+    order_id: str | None = Field(default=None, min_length=1, max_length=64)
+
+
+class ReservationItemOut(BaseModel):
+    line_no: int
+    sku_id: str
+    name: str
+    price_cents: int
+    status: str
+    store_id: str | None = None
+    ready_at: str | None = None
+    acceptable_stores: list[str] = Field(default_factory=list)
+
+
+class ReservationOut(BaseModel):
+    reservation_id: str
+    status: str
+    expires_at: str
+    threshold_cents: int
+    discount_cents: int
+    original_total: int
+    payable_cents: int
+    order_id: str | None = None
+    created_at: str
+    fixed_at: str | None = None
+    cancelled_at: str | None = None
+    expired_at: str | None = None
+    completed_at: str | None = None
+    items: list[ReservationItemOut]
+
+
+class StoreReservationItemOut(BaseModel):
+    # 门店视角：只含本店被分到的单位，绝不含他店备货明细或他店可接受范围
+    reservation_id: str
+    line_no: int
+    sku_id: str
+    name: str
+    price_cents: int
+    status: str          # fixed 已分到本店待备妥 / ready 已备妥
+    ready_at: str | None = None

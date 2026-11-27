@@ -1,0 +1,20 @@
+INFO:     Started server process [1170]
+INFO:     Waiting for application startup.
+INFO:     Application startup complete.
+INFO:     Uvicorn running on http://127.0.0.1:8124 (Press CTRL+C to quit)
+INFO:     127.0.0.1:47394 - "POST /mall/skus/SHOE HTTP/1.1" 201 Created
+INFO:     127.0.0.1:47400 - "PUT /store/inventory HTTP/1.1" 200 OK
+INFO:     127.0.0.1:47404 - "PUT /store/inventory HTTP/1.1" 200 OK
+INFO:     127.0.0.1:47410 - "POST /mall/reservations HTTP/1.1" 201 Created
+INFO:     127.0.0.1:47426 - "POST /mall/reservations/RV-DEMO/fix HTTP/1.1" 200 OK
+INFO:     127.0.0.1:47430 - "GET /store/reservations HTTP/1.1" 200 OK
+INFO:     127.0.0.1:47442 - "GET /store/reservations HTTP/1.1" 200 OK
+INFO:     127.0.0.1:47458 - "POST /store/reservations/RV-DEMO/items/2/ready HTTP/1.1" 200 OK
+INFO:     127.0.0.1:47466 - "POST /store/reservations/RV-DEMO/items/1/ready HTTP/1.1" 200 OK
+INFO:     127.0.0.1:47476 - "POST /mall/reservations/RV-DEMO/complete HTTP/1.1" 200 OK
+INFO:     127.0.0.1:47488 - "GET /mall/inventory HTTP/1.1" 200 OK
+INFO:     127.0.0.1:47500 - "GET /mall/orders/RO-RV-DEMO/reconciliation HTTP/1.1" 200 OK
+INFO:     Shutting down
+INFO:     Waiting for application shutdown.
+INFO:     Application shutdown complete.
+INFO:     Finished server process [1170]

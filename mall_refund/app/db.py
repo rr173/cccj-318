@@ -166,6 +166,88 @@ CREATE TABLE IF NOT EXISTS bank_receipts (
     amount_cents   INTEGER NOT NULL CHECK (amount_cents > 0),
     created_at     TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+-- ============================================================== 到店提货预约
+-- SKU：商场维护名称与统一售价。预约创建时冻结名称/单价，之后改价改名
+-- 不影响已成立的预约。
+CREATE TABLE IF NOT EXISTS skus (
+    sku_id       TEXT PRIMARY KEY,
+    name         TEXT NOT NULL,
+    price_cents  INTEGER NOT NULL CHECK (price_cents >= 0),
+    created_at   TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at   TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- 门店报量：本店各 SKU 的未售实物「总数」（含已为预约留着的货）。
+-- 预约只做可行性匹配，不逐件占用行；能否兑现由全局匹配计算决定。
+CREATE TABLE IF NOT EXISTS store_inventory (
+    store_id      TEXT NOT NULL REFERENCES stores(store_id),
+    sku_id        TEXT NOT NULL REFERENCES skus(sku_id),
+    unsold_count  INTEGER NOT NULL CHECK (unsold_count >= 0),
+    updated_at    TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (store_id, sku_id)
+);
+CREATE INDEX IF NOT EXISTS idx_inventory_sku ON store_inventory(sku_id);
+
+-- 预约主单。status:
+--   active    未失效、未撤销、未成交（含已固定/已备妥的进行中预约）
+--   cancelled 商场撤销
+--   expired   到达失效时间（惰性标记；库存释放以 expires_at 时间谓词为准，
+--             不依赖该行被清理）
+--   completed 已成交为普通联营订单
+-- fingerprint 为创建内容规范化摘要，支撑「同号同内容重试幂等」。
+CREATE TABLE IF NOT EXISTS reservations (
+    reservation_id        TEXT PRIMARY KEY,
+    status                TEXT NOT NULL DEFAULT 'active'
+                          CHECK (status IN ('active', 'cancelled', 'expired', 'completed')),
+    -- 归一化 UTC 文本 'YYYY-MM-DD HH:MM:SS'，可直接做字典序时间比较
+    expires_at            TEXT NOT NULL,
+    threshold_cents       INTEGER NOT NULL CHECK (threshold_cents >= 0),
+    discount_cents        INTEGER NOT NULL CHECK (discount_cents >= 0
+                                                 AND discount_cents <= threshold_cents),
+    original_total        INTEGER NOT NULL CHECK (original_total >= 0),
+    -- 预约时冻结的应付 = 原价合计 - 按预约条件判断的满减
+    payable_cents         INTEGER NOT NULL CHECK (payable_cents >= 0),
+    fingerprint           TEXT NOT NULL,
+    completed_paid_cents  INTEGER,          -- 成交实收，重试据此识别矛盾金额
+    order_id              TEXT,             -- 成交生成的普通联营订单
+    created_at            TEXT NOT NULL DEFAULT (datetime('now')),
+    fixed_at              TEXT,
+    cancelled_at          TEXT,
+    expired_at            TEXT,
+    completed_at          TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_reservations_status ON reservations(status, expires_at);
+
+-- 预约商品单位：同一 SKU 要多件即多行，每行一件。
+-- status: held 未固定门店 / fixed 已固定门店 / ready 本店已备妥。
+-- 固定后 store_id 非空且永不可改；name/price_cents 在预约创建时冻结。
+CREATE TABLE IF NOT EXISTS reservation_items (
+    reservation_id  TEXT NOT NULL REFERENCES reservations(reservation_id),
+    line_no         INTEGER NOT NULL CHECK (line_no >= 1),
+    sku_id          TEXT NOT NULL,
+    name            TEXT NOT NULL,
+    price_cents     INTEGER NOT NULL CHECK (price_cents >= 0),
+    status          TEXT NOT NULL DEFAULT 'held'
+                    CHECK (status IN ('held', 'fixed', 'ready')),
+    store_id        TEXT REFERENCES stores(store_id),
+    ready_at        TEXT,
+    PRIMARY KEY (reservation_id, line_no)
+);
+CREATE INDEX IF NOT EXISTS idx_ritems_reservation ON reservation_items(reservation_id);
+CREATE INDEX IF NOT EXISTS idx_ritems_store ON reservation_items(store_id);
+CREATE INDEX IF NOT EXISTS idx_ritems_sku ON reservation_items(sku_id);
+
+-- 每件单位可接受的取货门店（一件可接受多家）。固定门店只能取自此表。
+CREATE TABLE IF NOT EXISTS reservation_item_stores (
+    reservation_id  TEXT NOT NULL,
+    line_no         INTEGER NOT NULL,
+    store_id        TEXT NOT NULL REFERENCES stores(store_id),
+    PRIMARY KEY (reservation_id, line_no, store_id),
+    FOREIGN KEY (reservation_id, line_no)
+        REFERENCES reservation_items(reservation_id, line_no)
+);
+CREATE INDEX IF NOT EXISTS idx_ristores_store ON reservation_item_stores(store_id);
 """
 
 
