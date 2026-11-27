@@ -1,4 +1,4 @@
-"""商场端路由：签单、本地收款、退款结算、全量核账、客户台账。"""
+"""商场端路由：签单、本地收款、退款结算、全量核账、客户台账、商户打款。"""
 
 from __future__ import annotations
 
@@ -7,14 +7,27 @@ import sqlite3
 from fastapi import APIRouter, Depends
 
 from ..db import get_conn
+from ..payouts import (
+    cancel_payout,
+    create_payout,
+    get_payout,
+    list_payouts,
+    list_store_accounts,
+    record_receipt,
+    send_payout,
+)
 from ..schemas import (
     CustomerLedgerOut,
     OrderCreateIn,
     OrderOut,
     PaymentIn,
+    PayoutCreateIn,
+    PayoutOut,
     ReconciliationOut,
     RefundSettleIn,
     RefundOut,
+    ReceiptIn,
+    StoreAccountOut,
     ItemOut,
 )
 from ..security import require_mall
@@ -83,3 +96,69 @@ def customer_ledger_endpoint(
     order_id: str, conn: sqlite3.Connection = Depends(get_conn)
 ) -> dict:
     return get_customer_ledger(conn, order_id)
+
+
+# ---------------------------------------------------------------- 商户打款
+
+
+@router.post("/payouts", response_model=PayoutOut, status_code=201)
+def create_payout_endpoint(
+    payload: PayoutCreateIn, conn: sqlite3.Connection = Depends(get_conn)
+) -> PayoutOut:
+    return create_payout(conn, payload)
+
+
+@router.get("/payouts", response_model=list[PayoutOut])
+def list_payouts_endpoint(conn: sqlite3.Connection = Depends(get_conn)) -> list[PayoutOut]:
+    return list_payouts(conn)
+
+
+@router.get("/payouts/{payout_id}", response_model=PayoutOut)
+def get_payout_endpoint(
+    payout_id: str, conn: sqlite3.Connection = Depends(get_conn)
+) -> PayoutOut:
+    return get_payout(conn, payout_id)
+
+
+@router.post("/payouts/{payout_id}/cancel", response_model=PayoutOut)
+def cancel_payout_endpoint(
+    payout_id: str, conn: sqlite3.Connection = Depends(get_conn)
+) -> PayoutOut:
+    return cancel_payout(conn, payout_id)
+
+
+@router.post("/payouts/{payout_id}/send", response_model=PayoutOut)
+def send_payout_endpoint(
+    payout_id: str, conn: sqlite3.Connection = Depends(get_conn)
+) -> PayoutOut:
+    return send_payout(conn, payout_id)
+
+
+@router.post(
+    "/payouts/{payout_id}/instructions/{instruction_id}/receipt",
+    response_model=PayoutOut,
+)
+def receipt_endpoint(
+    payout_id: str,
+    instruction_id: int,
+    payload: ReceiptIn,
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> PayoutOut:
+    return record_receipt(
+        conn, payout_id, instruction_id, payload.result, payload.amount_cents
+    )
+
+
+@router.get("/stores/accounts", response_model=list[StoreAccountOut])
+def store_accounts_endpoint(conn: sqlite3.Connection = Depends(get_conn)) -> list[StoreAccountOut]:
+    store_ids = [
+        r["store_id"] for r in conn.execute("SELECT store_id FROM stores ORDER BY store_id")
+    ]
+    return list_store_accounts(conn, store_ids)
+
+
+@router.get("/stores/{store_id}/account", response_model=StoreAccountOut)
+def store_account_endpoint(
+    store_id: str, conn: sqlite3.Connection = Depends(get_conn)
+) -> StoreAccountOut:
+    return list_store_accounts(conn, [store_id])[0]

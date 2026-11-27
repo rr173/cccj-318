@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel, Field, StrictInt, field_validator, model_validator
 
 
@@ -119,3 +121,76 @@ class CustomerLedgerOut(BaseModel):
     paid_cents: int | None
     total_customer_refunded: int
     total_customer_receivable: int
+
+
+# ---------- 商户打款 ----------
+
+
+class PayoutLineIn(BaseModel):
+    # 每店一行，申请金额必须为正整数分
+    store_id: str = Field(min_length=1, max_length=32)
+    amount_cents: StrictInt = Field(gt=0)
+
+
+class PayoutCreateIn(BaseModel):
+    # 财务以单号 + 各店金额开单；同店不允许出现两行
+    payout_id: str = Field(min_length=1, max_length=64)
+    lines: list[PayoutLineIn] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _unique_stores(self) -> "PayoutCreateIn":
+        seen = [line.store_id for line in self.lines]
+        if len(seen) != len(set(seen)):
+            raise ValueError("打款单内同一门店只能有一行")
+        return self
+
+
+class ReceiptIn(BaseModel):
+    # result: arrived 全额到账 / failed 失败；金额必须与原指令一致
+    result: Literal["arrived", "failed"]
+    amount_cents: StrictInt = Field(gt=0)
+
+
+class PayoutLineOut(BaseModel):
+    payout_id: str
+    payout_status: str
+    store_id: str
+    requested_cents: int     # 起初申请
+    amount_cents: int        # 当前待送 / 已送金额
+    instruction_id: int | None = None
+    line_no: int | None = None
+    bank_result: str | None = None
+
+
+class PayoutOut(BaseModel):
+    payout_id: str
+    status: str
+    created_at: str
+    sent_at: str | None = None
+    cancelled_at: str | None = None
+    total_requested_cents: int
+    total_amount_cents: int
+    lines: list[PayoutLineOut]
+
+
+class StorePayoutLineOut(BaseModel):
+    payout_id: str
+    payout_status: str
+    store_id: str
+    requested_cents: int
+    amount_cents: int
+    instruction_id: int | None = None
+    line_no: int | None = None
+    bank_result: str | None = None
+    created_at: str
+    sent_at: str | None = None
+
+
+class StoreAccountOut(BaseModel):
+    store_id: str
+    accrued_cents: int
+    arrived_cents: int
+    in_transit_cents: int
+    draft_hold_cents: int
+    available_cents: int
+    owed_cents: int

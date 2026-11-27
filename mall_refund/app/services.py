@@ -34,6 +34,7 @@ from collections import defaultdict
 from collections.abc import Iterable
 
 from .errors import BusinessError, ConflictError, NotFoundError
+from .payouts import trim_draft_lines_for_store
 from .schemas import ItemIn, OrderCreateIn, RefundOut, StoreChargebackOut
 
 
@@ -358,6 +359,10 @@ def settle_refund(
             "UPDATE order_items SET status = 'refunded' WHERE item_id = ?",
             [(r["item_id"],) for r in rows],
         )
+        # 退款冲回立即生效；若某店余额已不足以覆盖其未送出的打款占用，
+        # 只削减该店草稿行（不碰其他店、不碰已送指令、不使退款失效）。
+        for store_id in {r["store_id"] for r in rows}:
+            trim_draft_lines_for_store(conn, store_id)
         conn.commit()
     except sqlite3.IntegrityError:
         conn.rollback()

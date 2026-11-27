@@ -110,6 +110,62 @@ CREATE TABLE IF NOT EXISTS refund_items (
     PRIMARY KEY (refund_id, item_id),
     UNIQUE (item_id)
 );
+
+-- ------------------------------------------------------------------ 商户打款
+-- 打款单：财务以单号 + 每店一行金额开具。status:
+--   draft 已开单未送银行 / sent 已送银行（银行指令冻结） / cancelled 已撤销
+-- fingerprint 是开单内容的规范化摘要，用于「同一单号重复提交」幂等判定。
+CREATE TABLE IF NOT EXISTS payouts (
+    payout_id    TEXT PRIMARY KEY,
+    status       TEXT NOT NULL DEFAULT 'draft'
+                 CHECK (status IN ('draft', 'sent', 'cancelled')),
+    fingerprint  TEXT NOT NULL,
+    created_at   TEXT NOT NULL DEFAULT (datetime('now')),
+    sent_at      TEXT,
+    cancelled_at TEXT
+);
+
+-- 打款行：每单每店至多一行。requested_cents 是起初申请额（只增不减地留档），
+-- amount_cents 是当前金额：草稿期为「待送占用」，送出后即为银行指令金额；
+-- 退款冲回导致额度不足时只会把草稿行从新到旧削减，永不自动恢复。
+CREATE TABLE IF NOT EXISTS payout_lines (
+    payout_id       TEXT NOT NULL REFERENCES payouts(payout_id),
+    store_id        TEXT NOT NULL REFERENCES stores(store_id),
+    requested_cents INTEGER NOT NULL CHECK (requested_cents > 0),
+    amount_cents    INTEGER NOT NULL CHECK (amount_cents >= 0),
+    PRIMARY KEY (payout_id, store_id)
+);
+CREATE INDEX IF NOT EXISTS idx_payout_lines_store ON payout_lines(store_id);
+
+-- 银行指令行：送出时按当时非零金额一次性定格，之后即使再退货也不可更改。
+-- result: pending 在途 / arrived 已到账 / failed 失败（释放占用）。
+CREATE TABLE IF NOT EXISTS bank_instructions (
+    instruction_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    payout_id      TEXT NOT NULL REFERENCES payouts(payout_id),
+    store_id       TEXT NOT NULL REFERENCES stores(store_id),
+    line_no        INTEGER NOT NULL CHECK (line_no > 0),
+    amount_cents   INTEGER NOT NULL CHECK (amount_cents > 0),
+    result         TEXT NOT NULL DEFAULT 'pending'
+                   CHECK (result IN ('pending', 'arrived', 'failed')),
+    created_at     TEXT NOT NULL DEFAULT (datetime('now')),
+    resolved_at    TEXT,
+    UNIQUE (payout_id, store_id),
+    UNIQUE (payout_id, line_no)
+);
+CREATE INDEX IF NOT EXISTS idx_bank_instructions_store
+    ON bank_instructions(store_id, result);
+
+-- 银行回执：每条指令行只接受一份回执。重复提交同一结果幂等，
+-- 相反结果/不同金额视为矛盾回执而拒绝。
+CREATE TABLE IF NOT EXISTS bank_receipts (
+    instruction_id INTEGER PRIMARY KEY
+                   REFERENCES bank_instructions(instruction_id),
+    payout_id      TEXT NOT NULL,
+    store_id       TEXT NOT NULL,
+    result         TEXT NOT NULL CHECK (result IN ('arrived', 'failed')),
+    amount_cents   INTEGER NOT NULL CHECK (amount_cents > 0),
+    created_at     TEXT NOT NULL DEFAULT (datetime('now'))
+);
 """
 
 
