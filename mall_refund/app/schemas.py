@@ -222,12 +222,43 @@ class InventoryLineIn(BaseModel):
 
 class InventoryReportIn(BaseModel):
     lines: list[InventoryLineIn] = Field(min_length=1)
+    # 可选盘点依据：GET /store/inventory/basis 取得的各 SKU 版本戳。
+    # 携带时须覆盖全部所报 SKU；任一所报 SKU 在取依据后发生过报量、
+    # 调拨库存变动或预约成交扣减（版本不一致），整次盘点拒绝。
+    basis: list["InventoryBasisLineIn"] | None = None
+
+    @model_validator(mode="after")
+    def _unique_basis_skus(self) -> "InventoryReportIn":
+        if self.basis is not None:
+            ids = [b.sku_id for b in self.basis]
+            if len(ids) != len(set(ids)):
+                raise ValueError("盘点依据内同一 SKU 只能出现一行")
+        return self
+
+
+class InventoryBasisLineIn(BaseModel):
+    sku_id: str = Field(min_length=1, max_length=64)
+    version: StrictInt = Field(ge=0)
+
+
+class InventoryBasisLineOut(BaseModel):
+    sku_id: str
+    unsold_count: int
+    version: int
+
+
+class InventoryBasisOut(BaseModel):
+    # 本店各 SKU 的报量依据：取得时刻的版本戳与未售总数
+    store_id: str
+    captured_at: str
+    lines: list[InventoryBasisLineOut]
 
 
 class InventoryOut(BaseModel):
     store_id: str
     sku_id: str
     unsold_count: int
+    version: int
     updated_at: str
 
 
@@ -331,3 +362,67 @@ class StoreReservationItemOut(BaseModel):
     price_cents: int
     status: str          # fixed 已分到本店待备妥 / ready 已备妥
     ready_at: str | None = None
+
+
+# ============================================================== 门店间调拨
+
+
+class TransferLineIn(BaseModel):
+    # 调拨/交接的 SKU 行：件数为正整数
+    sku_id: str = Field(min_length=1, max_length=64)
+    quantity: StrictInt = Field(ge=1)
+
+
+class TransferCreateIn(BaseModel):
+    # 商场开调拨单：单号 + 发货店 + 收货店 + 各 SKU 正整数件数，整单留货
+    transfer_id: str = Field(min_length=1, max_length=64)
+    from_store: str = Field(min_length=1, max_length=32)
+    to_store: str = Field(min_length=1, max_length=32)
+    lines: list[TransferLineIn] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _valid_transfer(self) -> "TransferCreateIn":
+        if self.from_store == self.to_store:
+            raise ValueError("发货店与收货店不能是同一门店")
+        ids = [line.sku_id for line in self.lines]
+        if len(ids) != len(set(ids)):
+            raise ValueError("同一 SKU 在一张调拨单内只能出现一行")
+        return self
+
+
+class TransferOpIn(BaseModel):
+    # 一次交接操作：单内操作号 + 所处理的 SKU 与件数。
+    # 同操作号同内容重试幂等；同操作号不同内容拒绝。
+    op_id: str = Field(min_length=1, max_length=64)
+    lines: list[TransferLineIn] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _unique_skus(self) -> "TransferOpIn":
+        ids = [line.sku_id for line in self.lines]
+        if len(ids) != len(set(ids)):
+            raise ValueError("同一 SKU 在一次交接操作内只能出现一行")
+        return self
+
+
+class TransferLineOut(BaseModel):
+    sku_id: str
+    ordered: int        # 开单件数
+    pending: int        # 待发（open 状态仍留在发货店的件数）
+    in_transit: int     # 在途（已发出但尚未交接的件数）
+    received: int       # 收货店已确认收到
+    returned: int       # 发货店已确认退回
+    lost: int           # 商场已确认损失
+
+
+class TransferOut(BaseModel):
+    # 商场与两家当事门店共用的调拨视图：只含本单件数，
+    # 不含任何门店的库存总数或顾客/预约明细
+    transfer_id: str
+    status: str          # open / shipped / cancelled / settled
+    from_store: str
+    to_store: str
+    created_at: str
+    shipped_at: str | None = None
+    cancelled_at: str | None = None
+    settled_at: str | None = None
+    lines: list[TransferLineOut]

@@ -42,6 +42,9 @@ from .errors import BusinessError, ConflictError, NotFoundError
 from .matching import Unit, group_capacity, solve_sku
 from .schemas import (
     FixPickListIn,
+    InventoryBasisLineIn,
+    InventoryBasisLineOut,
+    InventoryBasisOut,
     InventoryLineIn,
     InventoryOut,
     ReservationCreateIn,
@@ -159,7 +162,8 @@ def _build_feasibility(
 ) -> tuple[dict[str, list[Unit]], dict[str, dict[str, int]]]:
     """构造逐 SKU 的 (未固定单位, 门店剩余容量)。
 
-    门店容量 = 报量总数 − 有效预约中已固定/备妥到该店的硬占用。
+    门店容量 = 报量总数 − 有效预约中已固定/备妥到该店的硬占用
+              − open 调拨单留在该店待发的硬占用。
     未固定单位只带可接受门店，参与最大流匹配。
     """
     inventory_rows = conn.execute(
@@ -179,6 +183,19 @@ def _build_feasibility(
         (R_ACTIVE, now),
     ).fetchall()
     for r in hard_rows:
+        cap = capacities.setdefault(r["sku_id"], {})
+        cap[r["store_id"]] = cap.get(r["store_id"], 0) - r["cnt"]
+
+    # 硬占用：open 调拨单的待发件仍计在发货店未售总数里，
+    # 但不能再承诺给提货预约，按 (发货店, SKU) 扣减容量
+    transfer_rows = conn.execute(
+        "SELECT tl.sku_id AS sku_id, t.from_store AS store_id, "
+        "SUM(tl.quantity) AS cnt "
+        "FROM transfer_lines tl "
+        "JOIN transfers t ON t.transfer_id = tl.transfer_id "
+        "WHERE t.status = 'open' GROUP BY tl.sku_id, t.from_store"
+    ).fetchall()
+    for r in transfer_rows:
         cap = capacities.setdefault(r["sku_id"], {})
         cap[r["store_id"]] = cap.get(r["store_id"], 0) - r["cnt"]
 
@@ -272,11 +289,20 @@ def list_skus(conn: sqlite3.Connection) -> list[SkuOut]:
 
 
 def report_inventory(
-    conn: sqlite3.Connection, store_id: str, lines: list[InventoryLineIn]
+    conn: sqlite3.Connection,
+    store_id: str,
+    lines: list[InventoryLineIn],
+    basis: list[InventoryBasisLineIn] | None = None,
 ) -> list[InventoryOut]:
     """门店以本店身份全量上报各 SKU 未售实物总数。
 
-    上报后所有有效预约仍须能同时兑现，否则整次上报不生效。
+    上报后所有有效预约仍须能同时兑现、且不侵占 open 调拨单的待发留货，
+    否则整次上报不生效。
+
+    携带盘点依据（basis）时：依据须覆盖全部所报 SKU，且每个所报 SKU 的
+    版本戳与当前一致——取得依据后若发生过报量、调拨库存变动或预约成交
+    扣减，即使件数已变回原值，也整次拒绝（409），须重新取依据。
+    每次成功报量使被报 SKU 版本 +1（即使件数没变）。
     """
     sweep_expired(conn)
     conn.execute("BEGIN IMMEDIATE")
@@ -302,11 +328,41 @@ def report_inventory(
         if missing:
             raise NotFoundError(f"SKU 不存在: {missing}")
 
-        # UPSERT 全量覆盖本店被上报的 SKU；未上报的 SKU 维持原数
+        if basis is not None:
+            basis_map = {b.sku_id: b.version for b in basis}
+            uncovered = sorted(set(sku_ids) - basis_map.keys())
+            if uncovered:
+                raise BusinessError(
+                    "basis_incomplete",
+                    f"盘点依据未覆盖全部所报 SKU: {uncovered}，请重新取依据",
+                )
+            current = {
+                r["sku_id"]: r["version"]
+                for r in conn.execute(
+                    f"SELECT sku_id, version FROM store_inventory WHERE store_id = ? "
+                    f"AND sku_id IN ({','.join('?' for _ in sku_ids)})",
+                    (store_id, *sku_ids),
+                ).fetchall()
+            }
+            stale = sorted(
+                sku for sku in sku_ids
+                if basis_map[sku] != current.get(sku, 0)
+            )
+            if stale:
+                raise ConflictError(
+                    "stale_basis",
+                    f"SKU {stale} 在盘点依据取得后发生过库存变动，"
+                    f"整次盘点拒绝，请重新取得报量依据",
+                )
+
+        # UPSERT 全量覆盖本店被上报的 SKU；未上报的 SKU 维持原数。
+        # 每次成功报量版本 +1：即使件数没变，也使此前取得的盘点依据失效。
         conn.executemany(
-            "INSERT INTO store_inventory(store_id, sku_id, unsold_count, updated_at) "
-            "VALUES (?, ?, ?, ?) "
-            "ON CONFLICT(store_id, sku_id) DO UPDATE SET unsold_count = excluded.unsold_count, "
+            "INSERT INTO store_inventory(store_id, sku_id, unsold_count, version, updated_at) "
+            "VALUES (?, ?, ?, 1, ?) "
+            "ON CONFLICT(store_id, sku_id) DO UPDATE SET "
+            "unsold_count = excluded.unsold_count, "
+            "version = store_inventory.version + 1, "
             "updated_at = excluded.updated_at",
             [(store_id, line.sku_id, line.unsold_count, now) for line in lines],
         )
@@ -326,10 +382,32 @@ def report_inventory(
             store_id=r["store_id"],
             sku_id=r["sku_id"],
             unsold_count=r["unsold_count"],
+            version=r["version"],
             updated_at=r["updated_at"],
         )
         for r in rows
     ]
+
+
+def get_inventory_basis(conn: sqlite3.Connection, store_id: str) -> InventoryBasisOut:
+    """本店各 SKU 的报量依据：当前版本戳与未售总数，随盘点结果一起提交。"""
+    rows = conn.execute(
+        "SELECT sku_id, unsold_count, version FROM store_inventory "
+        "WHERE store_id = ? ORDER BY sku_id",
+        (store_id,),
+    ).fetchall()
+    return InventoryBasisOut(
+        store_id=store_id,
+        captured_at=now_text(),
+        lines=[
+            InventoryBasisLineOut(
+                sku_id=r["sku_id"],
+                unsold_count=r["unsold_count"],
+                version=r["version"],
+            )
+            for r in rows
+        ],
+    )
 
 
 def list_inventory(
@@ -349,6 +427,7 @@ def list_inventory(
             store_id=r["store_id"],
             sku_id=r["sku_id"],
             unsold_count=r["unsold_count"],
+            version=r["version"],
             updated_at=r["updated_at"],
         )
         for r in rows
@@ -789,6 +868,7 @@ def complete_reservation(
 
         # 扣减各店实际售出库存（同店同 SKU 汇总后一次扣）。固定/备妥阶段的
         # 可行性校验已保证库存足够，这里再用条件 UPDATE 兜底防超卖。
+        # 成交扣减是库存变动：版本 +1，使此前取得的盘点依据失效。
         sold: dict[tuple[str, str], int] = {}
         for it in items:
             sold[(it["store_id"], it["sku_id"])] = sold.get(
@@ -797,7 +877,8 @@ def complete_reservation(
         for (store_id, sku_id), qty in sold.items():
             cur = conn.execute(
                 "UPDATE store_inventory SET unsold_count = unsold_count - ?, "
-                "updated_at = ? WHERE store_id = ? AND sku_id = ? AND unsold_count >= ?",
+                "version = version + 1, updated_at = ? "
+                "WHERE store_id = ? AND sku_id = ? AND unsold_count >= ?",
                 (qty, now, store_id, sku_id, qty),
             )
             if cur.rowcount != 1:

@@ -171,7 +171,72 @@ SQLite 单写者锁把并发请求串行化为某个实际先后顺序；退款�
 - 所有写操作经 `BEGIN IMMEDIATE` 取得 SQLite 单写者锁，并发的报量、预约、
   固定、备妥、撤销、成交被串行化为某个实际先后顺序，结果均可按该顺序解释。
 
-## 4. 接口一览（含预约）
+## 4. 门店间调拨（开单留货 → 发出 → 分批交接 → 结清）
+
+商场可在两家门店之间调拨库存。**调拨不是销售**：不产生订单、退款或商户结算，
+只移动实物归属。不接物流系统——两店各自确认经手的实物。
+
+### 状态机
+
+```
+调拨单 open ──商场撤销──────────────> cancelled（留货立即释放）
+        open ──发货店确认整单发出────> shipped（发货店未售总数整单扣除，全部在途）
+        shipped ──分批 收到/退回/损失──> shipped（仍有在途）
+        shipped ──整单各件去向全明确──> settled（结清）
+```
+
+### 留货与发出
+
+- 商场以**调拨单号 + 发货店 + 收货店 + 各 SKU 正整数件数**开单，为整单留货；
+- 留货时实物**仍计在发货店未售总数**里，但作为硬占用从预约可行性容量中
+  扣除，不能再承诺给提货预约；已有的有效预约仍须能同时兑现——未固定取货店
+  的件照常参与全局匹配（可改配），固定清单不变；不能同时满足调拨和预约就
+  **整单拒绝**（不落库）；
+- 未发出的单可由商场撤销，留货立即可用于预约；
+- **发货店确认整单发出**后，货从该店未售总数中扣除、全部在途；在途货不计入
+  任何门店库存，收货店此时还不能拿它预约。
+
+### 分批交接（只处理在途货）
+
+| 操作 | 角色 | 效果 |
+|---|---|---|
+| `POST /store/transfers/{id}/receive` | 收货店 | 收货店未售库存增加 |
+| `POST /store/transfers/{id}/return` | 发货店 | 发货店未售库存增加 |
+| `POST /mall/transfers/{id}/loss` | 商场 | 确认损失，不加回任何库存 |
+
+- 每次操作须指明**单内操作号 + 所处理的 SKU 与件数**，只能处理尚在途的货；
+- 一件只能有一种最终去向（`received + returned + lost <= 开单件数`，
+  由条件 UPDATE 与 CHECK 双重保证）；仍在途的件能继续分批处理；
+- 整单各件去向都明确才结清（`settled`）；结清后新操作号不能再交接。
+
+### 报量与盘点依据
+
+- 原有报量继续报本店**未售实物总数**：含已留待发的货，不含在途货；
+  报量只是盘点申报，**不能代替交接确认**；
+- 门店用 `GET /store/inventory/basis` 取得本店各 SKU 的**报量依据**
+  （版本戳 + 未售总数），随盘点结果一起提交
+  （`PUT /store/inventory` 带 `basis`）；
+- 每个 SKU 的库存行维护单调递增版本：报量、调拨库存变动（发出/收到/退回）、
+  预约成交扣减都使版本 +1。所报 SKU 在依据取得后发生过任一变动，
+  **即使件数已变回原值，也整次拒绝旧盘点**（409），须重新取依据；
+  不带依据的直接报量保持原行为（同样使版本 +1）；
+- 新的有效报量不能侵占仍待发的货，也不能破坏预约承诺（可行性校验含
+  open 调拨留货硬占用），否则整次报量不生效。
+
+### 幂等、隔离与并发
+
+- 同一调拨单号同内容重试幂等（不重复留货），异内容 409；已撤销/已结清的
+  单号不复活；发出/撤销为整单动作，重复调用幂等不重复扣库存；
+- 同一单内操作号同内容重试不重复影响库存或交接结果（即使该操作曾使整单
+  结清，重试仍幂等返回）；同号异内容 409；
+- 商场与两家当事门店可查各 SKU 的**待发/在途/收到/退回/损失**件数；
+  其他门店查看或操作该单统一 404；调拨视图只含本单件数，不含任何门店的
+  库存总数或顾客/预约明细；
+- 所有写操作在单个 `BEGIN IMMEDIATE` 事务内完成：并发的调拨、报量与预约
+  被串行化为某个实际先后顺序；发出在同一事务内扣库存 + 改单状态，交接在
+  同一事务内加库存 + 记去向，重启后不会出现单据与实物库存各更新一半。
+
+## 5. 接口一览（含预约与调拨）
 
 | 角色 | 方法 | 路径 | 说明 |
 |---|---|---|---|
@@ -192,7 +257,8 @@ SQLite 单写者锁把并发请求串行化为某个实际先后顺序；退款�
 | 门店 | GET | `/store/account` | 本店已付/在途/待送/可再安排/欠额 |
 | 门店 | GET | `/store/payouts`、`/store/payouts/{id}` | 本店打款行（不含他店） |
 | 商场 | POST/PUT/GET | `/mall/skus[/{sku_id}]` | 维护 SKU 名称与统一售价 |
-| 门店 | PUT/GET | `/store/inventory` | 本店报量（未售实物总数，含留货）/查本店库存 |
+| 门店 | PUT/GET | `/store/inventory` | 本店报量（未售实物总数，含留货待发、不含在途；可带盘点依据）/查本店库存 |
+| 门店 | GET | `/store/inventory/basis` | 取得本店各 SKU 的报量依据（版本戳），随盘点结果提交 |
 | 商场 | GET | `/mall/inventory?store_id=` | 查全量或指定店库存 |
 | 商场 | POST | `/mall/reservations` | 创建预约（同号同内容重试幂等） |
 | 商场 | GET | `/mall/reservations[/{id}]` | 列预约（默认仅进行中，`include_finished=true` 含已结束）/查详情 |
@@ -201,6 +267,14 @@ SQLite 单写者锁把并发请求串行化为某个实际先后顺序；退款�
 | 商场 | POST | `/mall/reservations/{id}/complete` | 本地收款成交（生成已收款普通订单） |
 | 门店 | GET | `/store/reservations` | 只看本店被分到的备货单位 |
 | 门店 | POST | `/store/reservations/{id}/items/{line_no}/ready` | 本店确认备妥（幂等） |
+| 商场 | POST | `/mall/transfers` | 开调拨单（整单留货；同号同内容重试幂等） |
+| 商场 | GET | `/mall/transfers[/{id}]` | 查调拨单各 SKU 待发/在途/收到/退回/损失件数 |
+| 商场 | POST | `/mall/transfers/{id}/cancel` | 撤销未发出的调拨单（幂等） |
+| 商场 | POST | `/mall/transfers/{id}/loss` | 确认在途货损失（不加回库存） |
+| 门店 | GET | `/store/transfers[/{id}]` | 查本店为当事店的调拨单（他店单统一 404） |
+| 门店 | POST | `/store/transfers/{id}/ship` | 发货店确认整单发出（幂等） |
+| 门店 | POST | `/store/transfers/{id}/receive` | 收货店分批确认收到（操作号幂等） |
+| 门店 | POST | `/store/transfers/{id}/return` | 发货店确认实际退回（操作号幂等） |
 
 鉴权头：商场 `X-Mall-Key`，门店 `X-Store-Key`。
 
@@ -245,18 +319,31 @@ SKU 改价不影响已冻结预约、报量下调破坏承诺时整次回滚、H
 成交重试用同一订单不重复扣货且矛盾金额 409、成交订单沿用退款打款规则、
 退款不补库存、直接签单不经预约库存、并发预约不超承诺/报量与预约并发可解释/
 并发成交只扣一次、重启后承诺不丢且无半成交。
+门店间调拨见 `tests/test_transfer.py`：开单留货不减未售总数但占住可承诺容量、
+留货与预约冲突整单拒绝、未固定件可改配且固定清单不变、同号幂等与异内容 409、
+撤销释放留货、发出整单扣减且在途货不可预约、分批收到/退回/损失只处理在途货、
+一件只能一种去向、整单结清、操作号幂等（结清后重试仍幂等）、
+报量不能侵占待发也不能代替交接确认、盘点依据在任何库存变动后失效
+（即使件数变回原值）、门店隔离（他店单统一 404、视图不含他店库存）、
+调拨不产生订单与结算、并发开单/并发交接/发出与报量并发均可按先后解释、
+重启后单据与库存一致。
 随机混合压力测试：`scripts/stress_reservations.py`
 （8 线程并发创建/固定/备妥/成交，结束后用生产匹配引擎复核全部有效预约
-仍可行、库存+在途承诺+已售扣减恒等、不存在未收款订单）。
+仍可行、库存+在途承诺+已售扣减恒等、不存在未收款订单）；
+调拨并发压力测试：`scripts/stress_transfers.py`
+（8 线程并发开单/发出/分批交接/预约，结束后复核交接明细与去向累计一致、
+一件一种去向、结清无在途、每店每 SKU 分量恒等
+「未售 = 初始 − 发出 + 收到 + 退回 − 已售」、留货硬占用下预约仍可行）。
 
 ### 复跑验证
 
 ```bash
-# 1. 单元 + 端到端（共 62 个用例）
+# 1. 单元 + 端到端（共 88 个用例）
 .venv/bin/python -m pytest tests/ -v
 
 # 2. 随机并发压力与不变量复核（退出码 0 即通过，可重复运行）
 .venv/bin/python -I scripts/stress_reservations.py
+.venv/bin/python -I scripts/stress_transfers.py
 
 # 3. 起真实服务，按接口调用顺序手工复跑
 ./run.sh                 # 默认 :8000，密钥 mall-admin-key / store-S01-key / store-S02-key
@@ -269,19 +356,31 @@ SKU 改价不影响已冻结预约、报量下调破坏承诺时整次回滚、H
 #    POST   /mall/reservations/{id}/complete       按冻结应付本地收款成交
 #    GET    /mall/inventory                        复核库存已按店扣减
 #    GET    /mall/orders/RO-{id}/reconciliation    复核生成的已收款普通订单与核账
+#
+#    —— 调拨 ——
+#    POST   /mall/transfers                        商场开调拨单（整单留货）
+#    GET    /mall/transfers/{id}                   查各 SKU 待发件数（未售总数未减）
+#    POST   /store/transfers/{id}/ship             发货店确认整单发出（未售总数扣除）
+#    POST   /store/transfers/{id}/receive          收货店分批确认收到（带操作号）
+#    POST   /store/transfers/{id}/return           发货店确认退回（带操作号）
+#    POST   /mall/transfers/{id}/loss              商场确认在途损失
+#    GET    /mall/transfers/{id}                   复核在途/收到/退回/损失与结清状态
+#    GET    /store/inventory/basis                 门店取盘点依据（版本戳）
+#    PUT    /store/inventory  （带 basis）         随盘点结果提交；依据过期整次拒绝
 ```
 
 ## 7. 目录结构
 
 ```
 app/
-  db.py           # 连接、WAL、建表、门店种子（含预约/SKU/库存表）
+  db.py           # 连接、WAL、建表、门店种子（含预约/SKU/库存/调拨表与旧库迁移）
   schemas.py      # 请求/响应模型（StrictInt 金额、带时区失效时间校验）
   security.py     # 商场/门店鉴权
   services.py     # 签单、收款、验收、退款结算、核账
   payouts.py      # 商户打款：额度台账、开单、削减、送出、回执
   matching.py     # 预约可行性：Dinic 最大流求二部 b-匹配
-  reservations.py # SKU、报量、预约创建/固定/备妥/撤销/失效/成交
+  reservations.py # SKU、报量（含盘点依据）、预约创建/固定/备妥/撤销/失效/成交
+  transfers.py    # 门店间调拨：开单留货、撤销、发出、分批交接、结清
   routers/        # mall / store / customer 三组路由
   main.py         # 应用入口与统一业务错误处理
 tests/
@@ -289,5 +388,9 @@ tests/
   test_payout.py
   test_reservation.py
   test_matching.py
+  test_transfer.py
   conftest.py     # 固定独立测试库
+scripts/
+  stress_reservations.py  # 预约并发压力与不变量复核
+  stress_transfers.py     # 调拨+预约并发压力与库存恒等复核
 ```

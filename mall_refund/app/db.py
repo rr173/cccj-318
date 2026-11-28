@@ -178,12 +178,17 @@ CREATE TABLE IF NOT EXISTS skus (
     updated_at   TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
--- 门店报量：本店各 SKU 的未售实物「总数」（含已为预约留着的货）。
+-- 门店报量：本店各 SKU 的未售实物「总数」（含已为预约留着的货、
+-- 含已留待发的调拨货，不含在途调拨货）。
 -- 预约只做可行性匹配，不逐件占用行；能否兑现由全局匹配计算决定。
+-- version 单调递增：每次报量、调拨库存变动（发出/收到/退回）、
+-- 预约成交扣减都 +1，作为门店盘点「报量依据」的失效戳——
+-- 取得依据后发生过任何变动，即使件数变回原值，旧盘点也整次拒绝。
 CREATE TABLE IF NOT EXISTS store_inventory (
     store_id      TEXT NOT NULL REFERENCES stores(store_id),
     sku_id        TEXT NOT NULL REFERENCES skus(sku_id),
     unsold_count  INTEGER NOT NULL CHECK (unsold_count >= 0),
+    version       INTEGER NOT NULL DEFAULT 0 CHECK (version >= 0),
     updated_at    TEXT NOT NULL DEFAULT (datetime('now')),
     PRIMARY KEY (store_id, sku_id)
 );
@@ -248,6 +253,65 @@ CREATE TABLE IF NOT EXISTS reservation_item_stores (
         REFERENCES reservation_items(reservation_id, line_no)
 );
 CREATE INDEX IF NOT EXISTS idx_ristores_store ON reservation_item_stores(store_id);
+
+-- ============================================================== 门店间调拨
+-- 调拨单：商场开具，整单留货。调拨不是销售——不产生订单、退款或商户结算。
+-- status:
+--   open      已开单留货（实物仍计在发货店未售总数里，但不再承诺给预约）
+--   shipped   发货店已确认整单发出（货从发货店未售总数扣除，全部在途）
+--   cancelled 商场撤销（仅 open 可撤销，留货立即释放）
+--   settled   整单各件去向（收到/退回/损失）全部明确，结清
+-- fingerprint 为开单内容规范化摘要，支撑「同号同内容重试幂等、异内容 409」。
+CREATE TABLE IF NOT EXISTS transfers (
+    transfer_id  TEXT PRIMARY KEY,
+    from_store   TEXT NOT NULL REFERENCES stores(store_id),
+    to_store     TEXT NOT NULL REFERENCES stores(store_id),
+    status       TEXT NOT NULL DEFAULT 'open'
+                 CHECK (status IN ('open', 'shipped', 'cancelled', 'settled')),
+    fingerprint  TEXT NOT NULL,
+    created_at   TEXT NOT NULL DEFAULT (datetime('now')),
+    shipped_at   TEXT,
+    cancelled_at TEXT,
+    settled_at   TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_transfers_from ON transfers(from_store, status);
+CREATE INDEX IF NOT EXISTS idx_transfers_to ON transfers(to_store, status);
+
+-- 调拨 SKU 行：quantity 为开单件数；received/returned/lost 为已交接去向累计。
+-- 在途件数 = quantity - received - returned - lost（仅 shipped 状态有意义）；
+-- 一件只能有一种最终去向由 CHECK (received + returned + lost <= quantity) 兜底。
+CREATE TABLE IF NOT EXISTS transfer_lines (
+    transfer_id  TEXT NOT NULL REFERENCES transfers(transfer_id),
+    sku_id       TEXT NOT NULL REFERENCES skus(sku_id),
+    quantity     INTEGER NOT NULL CHECK (quantity > 0),
+    received     INTEGER NOT NULL DEFAULT 0 CHECK (received >= 0),
+    returned     INTEGER NOT NULL DEFAULT 0 CHECK (returned >= 0),
+    lost         INTEGER NOT NULL DEFAULT 0 CHECK (lost >= 0),
+    PRIMARY KEY (transfer_id, sku_id),
+    CHECK (received + returned + lost <= quantity)
+);
+CREATE INDEX IF NOT EXISTS idx_transfer_lines_sku ON transfer_lines(sku_id);
+
+-- 调拨交接操作：收货店确认收到 / 发货店确认退回 / 商场确认损失。
+-- (transfer_id, op_id) 唯一：同一单内操作号同内容重试幂等，异内容拒绝。
+CREATE TABLE IF NOT EXISTS transfer_ops (
+    transfer_id  TEXT NOT NULL REFERENCES transfers(transfer_id),
+    op_id        TEXT NOT NULL,
+    op_type      TEXT NOT NULL CHECK (op_type IN ('receive', 'return', 'loss')),
+    actor_store  TEXT,                 -- receive=收货店 / return=发货店 / loss=NULL(商场)
+    fingerprint  TEXT NOT NULL,
+    created_at   TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (transfer_id, op_id)
+);
+
+CREATE TABLE IF NOT EXISTS transfer_op_lines (
+    transfer_id  TEXT NOT NULL,
+    op_id        TEXT NOT NULL,
+    sku_id       TEXT NOT NULL,
+    quantity     INTEGER NOT NULL CHECK (quantity > 0),
+    PRIMARY KEY (transfer_id, op_id, sku_id),
+    FOREIGN KEY (transfer_id, op_id) REFERENCES transfer_ops(transfer_id, op_id)
+);
 """
 
 
@@ -269,6 +333,13 @@ def init_db(db_path: str | None = None) -> None:
     conn = get_connection(db_path)
     try:
         conn.executescript(SCHEMA)
+        # 旧库迁移：store_inventory 增加盘点依据版本列
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(store_inventory)")}
+        if "version" not in cols:
+            conn.execute(
+                "ALTER TABLE store_inventory "
+                "ADD COLUMN version INTEGER NOT NULL DEFAULT 0"
+            )
         for store_id, name, key in SEED_STORES:
             conn.execute(
                 "INSERT OR IGNORE INTO stores(store_id, store_name, api_key) "

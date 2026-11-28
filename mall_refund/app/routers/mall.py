@@ -50,6 +50,9 @@ from ..schemas import (
     ItemOut,
     SkuIn,
     SkuOut,
+    TransferCreateIn,
+    TransferOpIn,
+    TransferOut,
 )
 from ..security import require_mall
 from ..services import (
@@ -59,6 +62,13 @@ from ..services import (
     get_reconciliation,
     record_payment,
     settle_refund,
+)
+from ..transfers import (
+    cancel_transfer,
+    create_transfer,
+    get_transfer,
+    list_transfers,
+    loss_transfer,
 )
 
 router = APIRouter(prefix="/mall", tags=["mall"], dependencies=[Depends(require_mall)])
@@ -270,3 +280,46 @@ def complete_reservation_endpoint(
         conn, reservation_id, payload.paid_cents, payload.order_id
     )
     return view
+
+
+# ============================================================== 门店间调拨
+
+
+@router.post("/transfers", response_model=TransferOut, status_code=201)
+def create_transfer_endpoint(
+    payload: TransferCreateIn, conn: sqlite3.Connection = Depends(get_conn)
+) -> JSONResponse:
+    view, created = create_transfer(conn, payload)
+    # 幂等重试返回 200，新建返回 201，便于调用方区分
+    return JSONResponse(view.model_dump(), status_code=201 if created else 200)
+
+
+@router.get("/transfers", response_model=list[TransferOut])
+def list_transfers_endpoint(
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> list[TransferOut]:
+    return list_transfers(conn)
+
+
+@router.get("/transfers/{transfer_id}", response_model=TransferOut)
+def get_transfer_endpoint(
+    transfer_id: str, conn: sqlite3.Connection = Depends(get_conn)
+) -> TransferOut:
+    return get_transfer(conn, transfer_id)
+
+
+@router.post("/transfers/{transfer_id}/cancel", response_model=TransferOut)
+def cancel_transfer_endpoint(
+    transfer_id: str, conn: sqlite3.Connection = Depends(get_conn)
+) -> TransferOut:
+    return cancel_transfer(conn, transfer_id)
+
+
+@router.post("/transfers/{transfer_id}/loss", response_model=TransferOut)
+def loss_transfer_endpoint(
+    transfer_id: str,
+    payload: TransferOpIn,
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> TransferOut:
+    # 商场确认仍未交接的在途货已损失（不加回任何库存）
+    return loss_transfer(conn, transfer_id, payload)

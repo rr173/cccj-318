@@ -35,6 +35,7 @@ def _clean_tables(client: TestClient) -> None:
     conn = get_connection()
     conn.execute("BEGIN IMMEDIATE")
     for table in (
+        "transfer_op_lines", "transfer_ops", "transfer_lines", "transfers",
         "reservation_item_stores", "reservation_items", "reservations",
         "store_inventory", "skus",
         "bank_receipts", "bank_instructions", "payout_lines", "payouts",
